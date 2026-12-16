@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Мониторинг афиши SKYLINE Cinema (skyline.by).
+Мониторинг афиш SKYLINE Cinema и mooon.
 Присылает уведомление в Telegram, когда в афише появляется фильм из списка.
 Запускать по cron, например раз в 30 минут.
 """
@@ -10,7 +10,9 @@ import os
 import re
 import sys
 import tomllib
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -20,6 +22,8 @@ from bs4 import BeautifulSoup
 # Какие страницы афиши смотреть (Минск; для Речицы добавьте https://skyline.by/rechitsa)
 URLS = ["https://skyline.by/afisha/"]
 
+MINSK = ZoneInfo("Europe/Minsk")
+MOOON_API = "https://rest.mooon.by/apigateway/events/selections"
 CONFIG_FILE = Path(__file__).with_name("config.toml")
 
 # Telegram (создайте бота через @BotFather, chat_id узнайте у @userinfobot)
@@ -81,6 +85,72 @@ def fetch_movies(url: str) -> dict[str, str]:
     return movies
 
 
+def fetch_skyline_movies() -> dict[str, str]:
+    movies = {}
+    for url in URLS:
+        try:
+            movies.update(fetch_movies(url))
+        except requests.RequestException as error:
+            print(f"Ошибка загрузки {url}: {error}", file=sys.stderr)
+    return movies
+
+
+def mooon_sales_open(event: dict, now: datetime) -> bool:
+    # Статусы mooon для подтверждённых сеансов, премьер и спецпроектов.
+    if event.get("status") not in (2, 5, 6) or event.get("available") is not True:
+        return False
+    shows = event.get("shows")
+    if event.get("showsPresent") is not True or not isinstance(shows, list):
+        return False
+    for show in shows:
+        if not isinstance(show, dict) or show.get("cityId") != 1:
+            continue
+        try:
+            # Как и сайт, читаем часы в endSaleTime как минские, несмотря на суффикс Z.
+            deadline = datetime.fromisoformat(show.get("endSaleTime")).replace(tzinfo=MINSK)
+        except (ValueError, TypeError):
+            continue
+        if now < deadline:
+            return True
+    return False
+
+
+def fetch_mooon_movies() -> dict[str, str]:
+    """Повторяет запрос вкладки «Скоро» для Минска."""
+    today = datetime.now(MINSK).date().isoformat()
+    response = requests.post(
+        MOOON_API,
+        json={"filters": {"cityId": 1, "date": today, "dateAfter": today, "premiere": 1}},
+        headers=HEADERS,
+        timeout=TIMEOUT,
+    )
+    response.raise_for_status()
+    selections = response.json()
+    if not isinstance(selections, list):
+        raise ValueError("Ожидался список подборок mooon")
+    for selection in selections:
+        if not isinstance(selection, dict) or selection.get("id") != 1:
+            continue
+        events = selection.get("events")
+        if not isinstance(events, list):
+            raise ValueError("Нет списка событий mooon")
+        movies = {}
+        now = datetime.now(MINSK)
+        valid_events = 0
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            event_id, title = event.get("id"), event.get("title")
+            if type(event_id) is int and isinstance(title, str) and title.strip():
+                valid_events += 1
+                if mooon_sales_open(event, now):
+                    movies[f"https://mooon.by/afisha/events/{event_id}"] = title.strip()
+        if not valid_events:
+            raise ValueError("Пустая афиша mooon")
+        return movies
+    raise ValueError("Нет подборки «Все» в ответе mooon")
+
+
 def match(title: str, watchlist: dict[str, list[str]]) -> str | None:
     words = normalize(title)
     for name, aliases in watchlist.items():
@@ -96,7 +166,7 @@ def load_state() -> dict:
             return json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             pass
-    return {"notified": [], "empty_alert_sent": False}
+    return {"notified": []}
 
 
 def save_state(state: dict) -> None:
@@ -126,33 +196,40 @@ def main() -> int:
 
     state = load_state()
     notified = set(state["notified"])
-    all_movies: dict[str, str] = {}
-
-    for url in URLS:
+    alerts = state.setdefault("empty_alerts", {})
+    alerts.setdefault("SKYLINE", state.pop("empty_alert_sent", False))
+    sources = {"SKYLINE": fetch_skyline_movies, "mooon": fetch_mooon_movies}
+    failed = False
+    for source, fetch in sources.items():
         try:
-            all_movies.update(fetch_movies(url))
-        except requests.RequestException as e:
-            print(f"Ошибка загрузки {url}: {e}", file=sys.stderr)
+            movies = fetch()
+        except (requests.RequestException, ValueError) as error:
+            print(f"Ошибка загрузки {source}: {error}", file=sys.stderr)
+            movies = None
 
-    # Защита от изменения вёрстки: если фильмов 0, предупреждаем один раз
-    if not all_movies:
-        if not state.get("empty_alert_sent"):
-            notify("⚠️ Скрипт мониторинга SKYLINE не нашёл ни одного фильма на странице. "
-                   "Возможно, сайт недоступен или изменилась вёрстка.")
-            state["empty_alert_sent"] = True
-            save_state(state)
-        return 1
-    state["empty_alert_sent"] = False
+        if movies is None or (source == "SKYLINE" and not movies):
+            failed = True
+            if not alerts.get(source):
+                notify(f"⚠️ В афише {source} не найдено ни одного фильма. "
+                       "Возможно, сайт недоступен или изменился формат данных.")
+            alerts[source] = True
+            continue
 
-    for href, title in all_movies.items():
-        name = match(title, watchlist)
-        if name and href not in notified:
-            notify(f"🎬 В афише SKYLINE появился фильм из вашего списка ({name}):\n{title}\n{href}")
-            notified.add(href)
+        alerts[source] = False
+        for href, title in movies.items():
+            name = match(title, watchlist)
+            key = f"sale:{href}" if source == "mooon" else href
+            if not name or key in notified:
+                continue
+            if source == "mooon":
+                notify(f"🎟 В mooon можно купить билеты на фильм из вашего списка ({name}):\n{title}\n{href}")
+            else:
+                notify(f"🎬 В афише {source} появился фильм из вашего списка ({name}):\n{title}\n{href}")
+            notified.add(key)
 
     state["notified"] = sorted(notified)
     save_state(state)
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":
