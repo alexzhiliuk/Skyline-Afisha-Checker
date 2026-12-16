@@ -15,3 +15,6 @@ wheels/
 # Local configuration
 .env
 config.toml
+
+# Runtime state
+skyline_state.json
