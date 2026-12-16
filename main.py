@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 import requests
@@ -19,15 +20,7 @@ from bs4 import BeautifulSoup
 # Какие страницы афиши смотреть (Минск; для Речицы добавьте https://skyline.by/rechitsa)
 URLS = ["https://skyline.by/afisha/"]
 
-# Ключ - как фильм называется для вас, значение - варианты названий.
-# Вариант срабатывает, если ВСЕ его слова есть в названии на сайте (порядок не важен,
-# регистр, ё/е и знаки препинания игнорируются).
-# Русские названия часто отличаются от рабочих, поэтому указывайте несколько вариантов.
-WATCHLIST = {
-    "Дюна 3": ["дюна 3", "дюна часть третья", "dune"],
-    "Мстители: Судный день": ["мстители доктор дум", "мстители судный день", "мстители"],
-    "Ёлки 13": ["елки 13"],
-}
+CONFIG_FILE = Path(__file__).with_name("config.toml")
 
 # Telegram (создайте бота через @BotFather, chat_id узнайте у @userinfobot)
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN", "")
@@ -49,6 +42,21 @@ MOVIE_HREF = re.compile(r"^https?://skyline\.by(?:/[a-z]+)?/afisha/[^/?#]+/?$")
 def normalize(text: str) -> set[str]:
     text = text.lower().replace("ё", "е")
     return set(re.findall(r"[\w]+", text))
+
+
+def load_watchlist() -> dict[str, list[str]]:
+    with CONFIG_FILE.open("rb") as file:
+        watchlist = tomllib.load(file).get("watchlist")
+    if not isinstance(watchlist, dict):
+        raise ValueError("Добавьте секцию [watchlist]")
+    for name, aliases in watchlist.items():
+        if not name.strip():
+            raise ValueError("Название фильма не может быть пустым")
+        if not isinstance(aliases, list) or not aliases or not all(
+            isinstance(alias, str) and normalize(alias) for alias in aliases
+        ):
+            raise ValueError(f"Для «{name}» укажите список непустых вариантов названия")
+    return watchlist
 
 
 def fetch_movies(url: str) -> dict[str, str]:
@@ -73,9 +81,9 @@ def fetch_movies(url: str) -> dict[str, str]:
     return movies
 
 
-def match(title: str) -> str | None:
+def match(title: str, watchlist: dict[str, list[str]]) -> str | None:
     words = normalize(title)
-    for name, aliases in WATCHLIST.items():
+    for name, aliases in watchlist.items():
         for alias in aliases:
             if normalize(alias) <= words:
                 return name
@@ -110,6 +118,12 @@ def notify(text: str) -> None:
 
 
 def main() -> int:
+    try:
+        watchlist = load_watchlist()
+    except (OSError, ValueError) as error:
+        print(f"Ошибка чтения {CONFIG_FILE}: {error}", file=sys.stderr)
+        return 2
+
     state = load_state()
     notified = set(state["notified"])
     all_movies: dict[str, str] = {}
@@ -131,7 +145,7 @@ def main() -> int:
     state["empty_alert_sent"] = False
 
     for href, title in all_movies.items():
-        name = match(title)
+        name = match(title, watchlist)
         if name and href not in notified:
             notify(f"🎬 В афише SKYLINE появился фильм из вашего списка ({name}):\n{title}\n{href}")
             notified.add(href)
